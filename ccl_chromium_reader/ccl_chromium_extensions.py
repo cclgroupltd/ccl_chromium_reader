@@ -223,6 +223,7 @@ class ExtensionsReader:
         return ext_ids
 
     def _discover_extensions__codecache(self, code_cache_path):
+        code_cache_path = pathlib.Path(self._profile_path, code_cache_path)
         ext_ids = set()
         if code_cache_path.is_dir():
             cache = ChromiumSimpleFileCache(code_cache_path)
@@ -290,7 +291,7 @@ class ExtensionsReader:
             try:
                 discovered_ext_ids = discovery_func()
             except Exception as ex:
-                log.warning("Failed to discover extensions from %s)", name, ex, exc_info=True)
+                log.warning("Failed to discover extensions from %s: %s", name, ex, exc_info=True)
                 if _DEBUG:
                     raise
                 else:
