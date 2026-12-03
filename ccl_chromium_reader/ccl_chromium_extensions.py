@@ -20,7 +20,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
-__version__ = "0.1"
+__version__ = "0.1.1"
 __description__ = "Library for reading Chrome/Chromium extension data"
 __contact__ = "Alex Caithness"
 
@@ -223,7 +223,7 @@ class ExtensionsReader:
         return ext_ids
 
     def _discover_extensions__codecache(self, code_cache_path):
-        code_cache_path = pathlib.Path(self._profile_path, code_cache_path)
+        code_cache_path = self._profile_path / code_cache_path
         ext_ids = set()
         if code_cache_path.is_dir():
             cache = ChromiumSimpleFileCache(code_cache_path)
