@@ -1170,6 +1170,13 @@ class SimpleCacheFile:
     def __init__(self, cache_file: typing.Union[os.PathLike, str]):
         self._path = pathlib.Path(cache_file)
         self._reader = BinaryReader(self._path.open("rb"))
+        try:
+            self._read_layout()
+        except BaseException:
+            self.close()
+            raise
+
+    def _read_layout(self):
         self._header = SimpleCacheHeader.from_reader(self._reader)
         self._key = self._reader.read_raw(self._header.key_length).decode("latin-1")
 
@@ -1266,6 +1273,8 @@ class ChromiumSimpleFileCache(ChromiumCache):
     def __init__(self, cache_dir: typing.Union[os.PathLike, str]):
         self._cache_dir = pathlib.Path(cache_dir)
         self._entry_info: dict[str, list[SimpleCacheEntryInfo]] = {}
+        # (file name, reason) for each stream 0 file that could not be opened and was left out of the index
+        self.skipped_files: list[tuple[str, str]] = []
         self._file_lookup = types.MappingProxyType(self._build_keys())
 
     @property
@@ -1277,7 +1286,14 @@ class ChromiumSimpleFileCache(ChromiumCache):
         lookup: dict[str, list[pathlib.Path]] = {}
         for cache_file in self._cache_dir.iterdir():
             if cache_file.is_file() and ChromiumSimpleFileCache._STREAM_0_1_FILENAME_PATTERN.match(cache_file.name):
-                with SimpleCacheFile(cache_file) as cf:
+                try:
+                    cf = SimpleCacheFile(cache_file)
+                except (ValueError, OSError, EOFError, struct.error) as ex:
+                    # one truncated or zeroed file should cost its own entry, not the whole cache
+                    log.warning("Simple cache file %s could not be opened and is skipped: %s", cache_file.name, ex)
+                    self.skipped_files.append((cache_file.name, str(ex)))
+                    continue
+                with cf:
                     # if cf.key in lookup:
                     #     raise ValueError(f"{cf.key} already in lookup (please contact developer)")
                     lookup.setdefault(cf.key, [])
