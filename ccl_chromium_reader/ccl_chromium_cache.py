@@ -36,7 +36,7 @@ import struct
 import enum
 import zlib
 
-__version__ = "0.25"
+__version__ = "0.26"
 __description__ = "Library for reading Chrome/Chromium Cache (both blockfile and simple format)"
 __contact__ = "Alex Caithness"
 
@@ -1274,12 +1274,16 @@ class ChromiumSimpleFileCache(ChromiumCache):
         self._cache_dir = pathlib.Path(cache_dir)
         self._entry_info: dict[str, list[SimpleCacheEntryInfo]] = {}
         # (file name, reason) for each stream 0 file that could not be opened and was left out of the index
-        self.skipped_files: list[tuple[str, str]] = []
+        self._skipped_files: list[tuple[str, str]] = []
         self._file_lookup = types.MappingProxyType(self._build_keys())
 
     @property
     def cache_dir(self) -> pathlib.Path:
         return self._cache_dir
+
+    @property
+    def skipped_files(self) -> tuple[tuple[str, str], ...]:
+        return tuple(self._skipped_files)
 
     def _build_keys(self) -> dict[str, list[pathlib.Path]]:
         # doing it this way is slow, but saves on having a million file handles open
@@ -1291,7 +1295,7 @@ class ChromiumSimpleFileCache(ChromiumCache):
                 except (ValueError, OSError, EOFError, struct.error) as ex:
                     # one truncated or zeroed file should cost its own entry, not the whole cache
                     log.warning("Simple cache file %s could not be opened and is skipped: %s", cache_file.name, ex)
-                    self.skipped_files.append((cache_file.name, str(ex)))
+                    self._skipped_files.append((cache_file.name, str(ex)))
                     continue
                 with cf:
                     # if cf.key in lookup:
