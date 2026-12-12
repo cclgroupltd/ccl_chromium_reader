@@ -123,9 +123,9 @@ class ChromiumProfileFolder:
         """
         Closes any resources currently open in this profile folder.
 
-        One store refusing to close - an SQLite connection opened on another
-        thread raises on the calling one - must not leave the rest open, so every
-        store is attempted and the first error is raised afterwards.
+        Every store is attempted even if one fails to close (closing an SQLite
+        connection on a thread other than the one that opened it raises, for
+        example), and the first error is raised once all have been tried.
         """
         errors: list[Exception] = []
         stores = (self._local_storage, self._session_storage,
@@ -134,13 +134,13 @@ class ChromiumProfileFolder:
             if store is not None:
                 try:
                     store.close()
-                except Exception as exc:  # noqa: BLE001 - reported after the sweep
+                except Exception as exc:
                     errors.append(exc)
         for idb in (self._indexeddb_databases or {}).values():
             if idb is not None:
                 try:
                     idb.close()
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     errors.append(exc)
         if errors:
             raise errors[0]
