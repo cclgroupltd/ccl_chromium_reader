@@ -25,6 +25,7 @@ import abc
 import dataclasses
 import io
 import logging
+import math
 import os
 import re
 import sys
@@ -52,6 +53,51 @@ SIMPLE_EOF_SIZE = 24 if EIGHT_BYTE_PICKLE_ALIGNMENT else 20
 
 def decode_chrome_time(us: int) -> datetime.datetime:
     return _CHROME_EPOCH + datetime.timedelta(microseconds=us)
+
+
+def slow_super_fast_hash(data):
+    """
+    Pure python implementation of superfasthash, originally by Paul Hsieh. Used as the self-hashes in
+    EntryStores
+    """
+    # In Chromium: master/third_party/superfasthash/superfasthash.c
+
+    h = len(data)
+    rem = len(data) & 3
+    count = len(data) // 4
+
+    for i in range(count):
+        h += struct.unpack_from("<H", data, i * 4)[0] & 0xffffffff
+        tmp = (struct.unpack_from("<H", data, 2 + (i * 4))[0] << 11) ^ h
+        h = ((h << 16) & 0xffffffff) ^ tmp
+        h += h >> 11
+        h &= 0xffffffff
+
+    if rem == 3:
+        h += struct.unpack_from("<H", data, i * 4)[0]
+        h ^= (h << 16) & 0xffffffff
+        h ^= (data[-1] << 18) & 0xffffffff
+        h += h >> 11
+    elif rem == 2:
+        print(data[i * 4:])
+        h += struct.unpack_from("<H", data, i * 4)[0]
+        h ^= (h << 11) & 0xffffffff
+        h += h >> 17
+    elif rem == 1:
+        h += data[-1]
+        h ^= (h << 10) & 0xffffffff
+        h += h >> 1
+
+    h &= 0xffffffff
+
+    h ^= (h << 3) & 0xffffffff
+    h += h >> 5
+    h ^= (h << 4) & 0xffffffff
+    h += h >> 17
+    h ^= (h << 25) & 0xffffffff
+    h += h >> 6
+
+    return h & 0xffffffff
 
 
 class BinaryReader:
@@ -509,18 +555,19 @@ class EntryStore:
     flags: EntryFlags
     self_hash: int
     key: typing.Optional[str]
+    was_carved: bool
 
     @property
     def key_is_external(self) -> bool:
         return self.long_key_addr.is_initialized
 
     @classmethod
-    def from_bytes(cls, buffer: bytes):
+    def from_bytes(cls, buffer: bytes, was_unallocated=False):
         with BinaryReader.from_bytes(buffer) as reader:
             return cls.from_reader(reader)
 
     @classmethod
-    def from_reader(cls, reader: BinaryReader):
+    def from_reader(cls, reader: BinaryReader, was_unallocated=False):
         start = reader.tell()
 
         entry_hash = reader.read_uint32()
@@ -547,7 +594,7 @@ class EntryStore:
 
         return cls(
             entry_hash, next_entry, rankings_node, reuse_count, refetch_count, state, creation_time, key_length,
-            long_key_addr, data_sizes, data_addrs, flags, self_hash, key)
+            long_key_addr, data_sizes, data_addrs, flags, self_hash, key, was_unallocated)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -599,6 +646,22 @@ class BlockFileHeader:
         return cls(
             version, this_file, next_file, entry_size, num_entries, max_entries,
             empty, hints, updating, user, allocation_map)
+
+    def iter_allocation_map(self) -> typing.Iterable[typing.Tuple[int, bool]]:
+        """
+        Yields tuples of the offset of the data in the file and a bool indicating if it is allocated
+        """
+        for i, octet in enumerate(self.allocation_map):
+            for j in range(8):
+                yield (BlockFileHeader._BLOCK_HEADER_SIZE + (self.entry_size * (j + (i * 8))),
+                       (octet & (1 << j)) > 0)
+
+    def block_number_is_allocated(self, block_number):
+        return self.allocation_map[block_number // 8] & (1 << (block_number % 8)) > 0
+
+    def block_at_offset_is_allocated(self, offset):
+        block_number = (offset - BlockFileHeader._BLOCK_HEADER_SIZE) // self.entry_size
+        return self.allocation_map[block_number // 8] & (1 << (block_number % 8)) > 0
 
 
 class CachedMetadataFlags(enum.IntFlag):
@@ -942,11 +1005,17 @@ class ChromiumCache(abc.ABC):
 
 
 class ChromiumBlockFileCache(ChromiumCache):
-    def __init__(self, cache_dir: typing.Union[os.PathLike, str]):
+    def __init__(self, cache_dir: typing.Union[os.PathLike, str], *, carve_for_keys=True):
         self._in_dir = pathlib.Path(cache_dir)
         self._index_file = BlockFileIndexFile(self._in_dir / "index")
         self._block_files: dict[int, tuple[BlockFileHeader, typing.BinaryIO]] = {}
-        self._keys = self._build_keys()
+        if carve_for_keys:
+            # if we plan to carve for keys, we need block files available ahead of that
+            for data_file in self._in_dir.glob("data_*"):
+                block_file_number = int(re.match(r"data_(\d+)", data_file.name).group(1))
+                self._get_block_file(block_file_number)
+
+        self._keys = self._build_keys(carve_for_keys)
 
     def _get_block_file(self, block_file_number: int) -> tuple[BlockFileHeader, typing.BinaryIO]:
         if cached := self._block_files.get(block_file_number):
@@ -957,7 +1026,7 @@ class ChromiumBlockFileCache(ChromiumCache):
         self._block_files[block_file_number] = (header, block_file_stream)
         return header, block_file_stream
 
-    def _build_keys(self):
+    def _build_keys(self, carve_for_recoverable=False):
         result = {}
         for addr in self._index_file.index:
             visited_addr = set()
@@ -985,6 +1054,53 @@ class ChromiumBlockFileCache(ChromiumCache):
                 result[key] = es
                 addr = es.next_entry
 
+        if carve_for_recoverable:
+            # Entry stores are located in the 256 block files. We read the allocation map in each file
+            #  and look for self-hash matches (uint32 at offset 92 is a superfasthash of the proceeding 92
+            #  bytes.
+            for block_header, block_file in self._block_files.values():
+                if block_header.entry_size == 256:
+                    allocation_map = list(block_header.iter_allocation_map())  # list as we need random access
+                    for i, (offset, block_allocated) in enumerate(allocation_map):
+                        if not block_allocated:
+                            block_file.seek(offset)
+                            data = block_file.read(block_header.entry_size)
+                            if not data:
+                                break  # EOF hit, no need to continue past this point as we are reading in order
+
+                            # check the self-hash to establish if this is an EntryStore
+                            if struct.unpack_from("<I", data, 92)[0] == slow_super_fast_hash(data[0:92]):
+                                # check the key length field manually, so we know if we need to read ahead or pad
+                                key_length = struct.unpack_from("<I", data, 32)[0]
+                                long_key_addr = struct.unpack_from("<I", data, 36)[0]
+                                if long_key_addr != 0 or key_length <= block_header.entry_size - 96:
+                                    # Key isn't here or fits here entirely, so we can read the ES with this bock alone.
+                                    es = EntryStore.from_bytes(data, was_unallocated=True)
+                                else:
+                                    extra_block_count = math.ceil(
+                                        (key_length - (block_header.entry_size - 96)) / block_header.entry_size)
+                                    for _ in range(extra_block_count):
+                                        i += 1
+                                        if not allocation_map[i][1]:
+                                            block_file.seek(allocation_map[i][0])
+                                            data += block_file.read(block_header.entry_size)
+                                        else:
+                                            data += b"\x00" * block_header.entry_size
+
+                                    es = EntryStore.from_bytes(data, was_unallocated=True)
+
+                                if es.key is not None:
+                                    key = es.key
+                                else:
+                                    key = self.get_data_for_addr(
+                                        es.long_key_addr, only_if_unallocated=True).decode("utf-8")[0:es.key_length]
+
+                                if key is None:
+                                    key = f"RECOVERED_CACHEKEY_data_{block_header.this_file}_{offset}"
+                                if key in result:
+                                    key += f"|RECOVERED_CACHEKEY_data_{block_header.this_file}_{offset}"
+
+                                result[key] = es
         return result
 
     def _get_location(self, key: str, stream_number: int):
@@ -1023,11 +1139,13 @@ class ChromiumBlockFileCache(ChromiumCache):
 
         raise ValueError("unexpected file type")
 
-    def get_data_for_addr(self, addr: Addr) -> typing.Optional[bytes]:
+    def get_data_for_addr(self, addr: Addr, only_if_unallocated=False) -> typing.Optional[bytes]:
         if not addr.is_initialized:
             raise ValueError("Addr is not initialized")
         if addr.file_type in _BLOCK_FILE_FILETYPE:
             block_header, stream = self._get_block_file(addr.file_selector)
+            if only_if_unallocated and block_header.block_number_is_allocated(addr.block_number):
+                return None
             stream.seek(BlockFileHeader._BLOCK_HEADER_SIZE + (block_header.entry_size * addr.block_number))
             return stream.read(block_header.entry_size * addr.contiguous_blocks)
         elif addr.file_type == FileType.EXTERNAL:
@@ -1055,7 +1173,7 @@ class ChromiumBlockFileCache(ChromiumCache):
         if not addr.is_initialized:
             return None
 
-        data = self.get_data_for_addr(addr)
+        data = self.get_data_for_addr(addr, only_if_unallocated=es.was_carved)
         if data is None:
             return None
 
