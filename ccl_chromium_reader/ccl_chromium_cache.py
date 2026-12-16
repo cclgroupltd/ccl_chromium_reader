@@ -37,11 +37,10 @@ import struct
 import enum
 import zlib
 
-__version__ = "0.26"
+__version__ = "0.27"
 __description__ = "Library for reading Chrome/Chromium Cache (both blockfile and simple format)"
 __contact__ = "Alex Caithness"
 
-from ccl_chromium_reader.structures import ArtifactLocation
 from ccl_chromium_reader.profile_folder_protocols import ArtifactLocationProtocol
 
 log = logging.getLogger(__name__)
@@ -329,6 +328,17 @@ class Addr:
         self._file_selector = file_selector
         self._block_number = block_number
         self._reserved_bits = reserved_bits
+
+    def to_friendly_location_string(self):
+        if self.file_type in _BLOCK_FILE_FILETYPE:
+            file_name = f"data_{self.file_selector}"
+
+            offset = BlockFileHeader._BLOCK_HEADER_SIZE + (_BLOCKSIZE_FOR_FILETYPE[self.file_type] * self.block_number)
+            allocation_length = _BLOCKSIZE_FOR_FILETYPE[self.file_type] * self.contiguous_blocks
+            return f"{file_name} (Offset: {offset}; Allocated Length: {allocation_length})"
+        elif self.file_type == FileType.EXTERNAL:
+            file_name = f"f_{self.external_file_number:06x}"
+            return file_name
 
     def __hash__(self) -> int:
         h: int
@@ -914,13 +924,11 @@ class CachedMetadata:
         )
 
 
-#@dataclasses.dataclass(frozen=True)
 class CacheFileLocation(ArtifactLocationProtocol):
-    def __init__(self, file_name: str, offset: int):
+    def __init__(self, file_name: str, offset: int, was_recovered: bool):
         self._file_name = file_name
         self._offset = offset
-    # file_name: str
-    # offset: int
+        self._was_recovered = was_recovered
 
     @property
     def file_name(self):
@@ -931,6 +939,10 @@ class CacheFileLocation(ArtifactLocationProtocol):
         return self._file_name
 
     @property
+    def was_recovered(self):
+        return self._was_recovered
+
+    @property
     def offset(self) -> typing.Optional[int]:
         return self._offset
 
@@ -939,7 +951,7 @@ class CacheFileLocation(ArtifactLocationProtocol):
         return str(self)
 
     def __repr__(self):
-        return f"<CacheFileLocation; file_name: '{self.file_name}'; offset: {self.offset}"
+        return f"<CacheFileLocation; file_name: '{self.file_name}'; offset: {self.offset}>"
 
     def __str__(self):
         return f"{self.file_name} @ {self.offset}"
@@ -1010,7 +1022,7 @@ class ChromiumBlockFileCache(ChromiumCache):
         self._index_file = BlockFileIndexFile(self._in_dir / "index")
         self._block_files: dict[int, tuple[BlockFileHeader, typing.BinaryIO]] = {}
         if carve_for_keys:
-            # if we plan to carve for keys, we need block files available ahead of that
+            # If we plan to carve, all block files are needed before we build keys
             for data_file in self._in_dir.glob("data_*"):
                 block_file_number = int(re.match(r"data_(\d+)", data_file.name).group(1))
                 self._get_block_file(block_file_number)
@@ -1028,6 +1040,7 @@ class ChromiumBlockFileCache(ChromiumCache):
 
     def _build_keys(self, carve_for_recoverable=False):
         result = {}
+        seen_entrystores = set()
         for addr in self._index_file.index:
             visited_addr = set()
             while addr.is_initialized:
@@ -1043,26 +1056,37 @@ class ChromiumBlockFileCache(ChromiumCache):
                 try:
                     es = EntryStore.from_bytes(raw)
                 except (ValueError, OverflowError):
-                    log.warning("EntryStore could not be read and is being skipped")
+                    log.warning(
+                        "EntryStore at %s could not be read and is being skipped", addr.to_friendly_location_string())
                     log.debug("Bad EntryStore data: %r", raw)
                     break
                 if es.key is not None:
                     key = es.key
                 else:
-                    key = self.get_data_for_addr(es.long_key_addr).decode("utf-8")[0:es.key_length]
+                    key = self.get_data_for_addr(es.long_key_addr)[0:es.key_length].decode("utf-8")
 
                 result[key] = es
+                seen_entrystores.add(es)
                 addr = es.next_entry
 
         if carve_for_recoverable:
-            # Entry stores are located in the 256 block files. We read the allocation map in each file
+            # Entry stores are located in the 256 block files. We read blocks not addressed in the index
             #  and look for self-hash matches (uint32 at offset 92 is a superfasthash of the proceeding 92
-            #  bytes.
+            #  bytes).
+
+            # Build lookup of addressed blocks
+            blocks_addressed_in_index: dict[int, set[int]] = {}  # file number: set of block numbers
+            for index_entry in self._index_file.index_initialized_only:
+                if index_entry.file_selector is not None:
+                    blocks_addressed_in_index.setdefault(index_entry.file_selector, set())
+                    for i in range(index_entry.contiguous_blocks):
+                        blocks_addressed_in_index[index_entry.file_selector].add(index_entry.block_number + i)
+
             for block_header, block_file in self._block_files.values():
                 if block_header.entry_size == 256:
                     allocation_map = list(block_header.iter_allocation_map())  # list as we need random access
                     for i, (offset, block_allocated) in enumerate(allocation_map):
-                        if not block_allocated:
+                        if i not in blocks_addressed_in_index[block_header.this_file]:
                             block_file.seek(offset)
                             data = block_file.read(block_header.entry_size)
                             if not data:
@@ -1089,11 +1113,20 @@ class ChromiumBlockFileCache(ChromiumCache):
 
                                     es = EntryStore.from_bytes(data, was_unallocated=True)
 
+                                if es in seen_entrystores:
+                                    continue  # genuine duplicate, we gain nothing from processing it
+
+                                seen_entrystores.add(es)
+
                                 if es.key is not None:
                                     key = es.key
                                 else:
-                                    key = self.get_data_for_addr(
-                                        es.long_key_addr, only_if_unallocated=True).decode("utf-8")[0:es.key_length]
+                                    key_raw = self.get_data_for_addr(
+                                        es.long_key_addr, only_if_unallocated=False)[0:es.key_length]
+                                    try:
+                                        key = key_raw.decode("utf-8")
+                                    except UnicodeDecodeError:
+                                        key = key_raw.decode("latin-1")
 
                                 if key is None:
                                     key = f"RECOVERED_CACHEKEY_data_{block_header.this_file}_{offset}"
@@ -1110,10 +1143,10 @@ class ChromiumBlockFileCache(ChromiumCache):
             file_name = f"data_{addr.file_selector}"
             block_header, stream = self._get_block_file(addr.file_selector)
             offset = BlockFileHeader._BLOCK_HEADER_SIZE + (block_header.entry_size * addr.block_number)
-            return CacheFileLocation(file_name, offset)
+            return CacheFileLocation(file_name, offset, es.was_carved)
         elif addr.file_type == FileType.EXTERNAL:
             file_name = f"f_{addr.external_file_number:06x}"
-            return CacheFileLocation(file_name, 0)
+            return CacheFileLocation(file_name, 0, es.was_carved)
 
         raise ValueError("unexpected file type")
 
@@ -1444,7 +1477,7 @@ class ChromiumSimpleFileCache(ChromiumCache):
             file_length = file.stat().st_size
             with SimpleCacheFile(file) as cf:
                 offset = file_length + cf.metadata_start_offset_negative
-            result.append(CacheFileLocation(file.name, offset))
+            result.append(CacheFileLocation(file.name, offset, False))
         return result
 
     def get_location_for_cachefile(self, key: typing.Union[str, CacheKey]) -> list[CacheFileLocation]:
@@ -1454,7 +1487,7 @@ class ChromiumSimpleFileCache(ChromiumCache):
         for file in self._file_lookup[key]:
             with SimpleCacheFile(file) as cf:
                 offset = cf.data_start_offset
-            result.append(CacheFileLocation(file.name, offset))
+            result.append(CacheFileLocation(file.name, offset, False))
         return result
 
     def get_metadata(self, key: typing.Union[str, CacheKey]) -> list[typing.Optional[CachedMetadata]]:
