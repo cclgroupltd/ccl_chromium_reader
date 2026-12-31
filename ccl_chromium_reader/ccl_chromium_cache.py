@@ -574,7 +574,7 @@ class EntryStore:
     @classmethod
     def from_bytes(cls, buffer: bytes, was_unallocated=False):
         with BinaryReader.from_bytes(buffer) as reader:
-            return cls.from_reader(reader)
+            return cls.from_reader(reader, was_unallocated=was_unallocated)
 
     @classmethod
     def from_reader(cls, reader: BinaryReader, was_unallocated=False):
@@ -1041,6 +1041,7 @@ class ChromiumBlockFileCache(ChromiumCache):
     def _build_keys(self, carve_for_recoverable=False):
         result = {}
         seen_entrystores = set()
+        live_blocks: set[tuple[int, int]] = set()  # (file number, block number) used by live entries
         for addr in self._index_file.index:
             visited_addr = set()
             while addr.is_initialized:
@@ -1060,6 +1061,10 @@ class ChromiumBlockFileCache(ChromiumCache):
                         "EntryStore at %s could not be read and is being skipped", addr.to_friendly_location_string())
                     log.debug("Bad EntryStore data: %r", raw)
                     break
+                for used in (addr, es.long_key_addr):
+                    if used.is_initialized and used.file_type in _BLOCK_FILE_FILETYPE:
+                        live_blocks.update(
+                            (used.file_selector, used.block_number + i) for i in range(used.contiguous_blocks))
                 if es.key is not None:
                     key = es.key
                 else:
@@ -1072,21 +1077,13 @@ class ChromiumBlockFileCache(ChromiumCache):
         if carve_for_recoverable:
             # Entry stores are located in the 256 block files. We read blocks not addressed in the index
             #  and look for self-hash matches (uint32 at offset 92 is a superfasthash of the proceeding 92
-            #  bytes).
-
-            # Build lookup of addressed blocks
-            blocks_addressed_in_index: dict[int, set[int]] = {}  # file number: set of block numbers
-            for index_entry in self._index_file.index_initialized_only:
-                if index_entry.file_selector is not None:
-                    blocks_addressed_in_index.setdefault(index_entry.file_selector, set())
-                    for i in range(index_entry.contiguous_blocks):
-                        blocks_addressed_in_index[index_entry.file_selector].add(index_entry.block_number + i)
+            #  bytes). Blocks used by the live walk above (including chained entries) are skipped.
 
             for block_header, block_file in self._block_files.values():
                 if block_header.entry_size == 256:
                     allocation_map = list(block_header.iter_allocation_map())  # list as we need random access
                     for i, (offset, block_allocated) in enumerate(allocation_map):
-                        if i not in blocks_addressed_in_index[block_header.this_file]:
+                        if (block_header.this_file, i) not in live_blocks:
                             block_file.seek(offset)
                             data = block_file.read(block_header.entry_size)
                             if not data:
