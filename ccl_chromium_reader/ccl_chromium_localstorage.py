@@ -233,9 +233,7 @@ class LocalStoreDb:
     def iter_script_keys(self, storage_key: str) -> col_abc.Iterable[str]:
         if storage_key not in self._all_storage_keys:
             raise KeyError(storage_key)
-        if storage_key not in self._records:
-            raise StopIteration
-        yield from self._records[storage_key].keys()
+        yield from self._records.get(storage_key, {}).keys()
 
     def contains_script_key(self, storage_key: str, script_key: str) -> bool:
         return script_key in self._records.get(storage_key, {})
@@ -279,7 +277,7 @@ class LocalStoreDb:
         """
         if not self.contains_storage_key(storage_key):
             return []
-        for script_key, values in self._records[storage_key].items():
+        for script_key, values in self._records.get(storage_key, {}).items():
             for seq, value in values.items():
                 if value.is_live or include_deletions:
                     yield value
@@ -341,7 +339,7 @@ class LocalStoreDb:
         :return: iterable of LocalStorageRecords
         """
         if not self.contains_script_key(storage_key, script_key):
-            raise KeyError((storage_key, script_key))
+            return
         for seq, value in self._records[storage_key][script_key].items():
             if value.is_live or include_deletions:
                 yield value
@@ -374,22 +372,22 @@ class LocalStoreDb:
                 if isinstance(script_key, str):
                     matched_script_keys = [script_key]
                 elif isinstance(script_key, re.Pattern):
-                    matched_script_keys = [x for x in self._records[matched_storage_key].keys() if script_key.search(x)]
+                    matched_script_keys = [x for x in self._records.get(matched_storage_key, {}).keys() if script_key.search(x)]
                 elif isinstance(script_key, col_abc.Collection):
                     script_key_set = set(script_key)
-                    matched_script_keys = list(self._records[matched_storage_key].keys() & script_key_set)
+                    matched_script_keys = list(self._records.get(matched_storage_key, {}).keys() & script_key_set)
                 elif isinstance(script_key, col_abc.Callable):
-                    matched_script_keys = [x for x in self._records[matched_storage_key].keys() if script_key(x)]
+                    matched_script_keys = [x for x in self._records.get(matched_storage_key, {}).keys() if script_key(x)]
                 else:
                     raise TypeError(f"Unexpected type for script key: {type(script_key)} (expects: {KeySearch})")
 
                 for key in matched_script_keys:
-                    for seq, value in self._records[matched_storage_key][key].items():
+                    for seq, value in self._records.get(matched_storage_key, {}).get(key, {}).items():
                         if value.is_live or include_deletions:
                             yielded = True
                             yield value
 
-            if not yielded:
+            if not yielded and raise_on_no_result:
                 raise KeyError((storage_key, script_key))
 
     def iter_metadata(self) -> col_abc.Iterable[StorageMetadata]:
@@ -429,7 +427,7 @@ class LocalStoreDb:
             return item in self._all_storage_keys
         elif isinstance(item, tuple) and len(item) == 2:
             host, key = item
-            return host in self._all_storage_keys and key in self._records[host]
+            return host in self._all_storage_keys and key in self._records.get(host, {})
         else:
             raise TypeError("item must be a string or a tuple of (str, str)")
 
